@@ -1,91 +1,82 @@
+const sqliteService = require('./sqliteService');
 const githubService = require('./githubService');
 const { validateMenuItem } = require('../validators/menuValidator');
 const logger = require('../utils/logger');
 
-let cache = null;
-let lastUpdated = null;
-const CACHE_TTL = 5000; // 5 seconds cache
+// Whether to sync to GitHub after each write (set GITHUB_SYNC=true in .env)
+const GITHUB_SYNC = process.env.GITHUB_SYNC === 'true';
 
 class MenuService {
-  async getMenu() {
-    const now = Date.now();
-    
-    if (cache && lastUpdated && now - lastUpdated < CACHE_TTL) {
-      logger.debug('Returning menu from cache');
-      return cache;
-    }
+  // ─── Read ────────────────────────────────────────────────────────────────
 
-    logger.debug('Fetching menu from GitHub');
-    cache = await githubService.readMenu();
-    lastUpdated = now;
-    return cache;
+  async getMenu() {
+    return sqliteService.getAll();
   }
 
   async getMenuById(id) {
-    const menu = await this.getMenu();
-    return menu.find(item => item.id === id);
+    return sqliteService.getById(id);
   }
+
+  // ─── Write ───────────────────────────────────────────────────────────────
 
   async createItem(itemData) {
     const { error, value } = validateMenuItem(itemData);
-    if (error) {
-      throw new Error(`Validation error: ${error.details[0].message}`);
-    }
+    if (error) throw new Error(`Validation error: ${error.details[0].message}`);
 
-    const menu = await this.getMenu();
-    const newItem = {
-      ...value,
-      id: Date.now().toString(),
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
-    };
-    menu.unshift(newItem);
-    
-    await githubService.writeMenu(menu, `Add item: ${newItem.name}`);
-    cache = menu;
-    lastUpdated = Date.now();
-    
+    const newItem = sqliteService.create(value);
+    this._syncToGithub('Add item');
     return newItem;
   }
 
   async updateItem(id, itemData) {
     const { error, value } = validateMenuItem(itemData);
-    if (error) {
-      throw new Error(`Validation error: ${error.details[0].message}`);
-    }
+    if (error) throw new Error(`Validation error: ${error.details[0].message}`);
 
-    const menu = await this.getMenu();
-    const index = menu.findIndex(item => item.id === id);
-    if (index === -1) {
-      throw new Error('Item not found');
-    }
+    const existing = sqliteService.getById(id);
+    if (!existing) throw new Error('Item not found');
 
-    menu[index] = {
-      ...menu[index],
-      ...value,
-      updatedAt: new Date().toISOString(),
-    };
-
-    await githubService.writeMenu(menu, `Update item: ${menu[index].name}`);
-    cache = menu;
-    lastUpdated = Date.now();
-
-    return menu[index];
+    const updated = sqliteService.update(id, value);
+    this._syncToGithub('Update item');
+    return updated;
   }
 
   async deleteItem(id) {
-    const menu = await this.getMenu();
-    const index = menu.findIndex(item => item.id === id);
-    if (index === -1) {
-      throw new Error('Item not found');
-    }
+    const existing = sqliteService.getById(id);
+    if (!existing) throw new Error('Item not found');
 
-    const deletedItem = menu.splice(index, 1)[0];
-    await githubService.writeMenu(menu, `Delete item: ${deletedItem.name}`);
-    cache = menu;
-    lastUpdated = Date.now();
+    const deleted = sqliteService.delete(id);
+    this._syncToGithub('Delete item');
+    return deleted;
+  }
 
-    return true;
+  // ─── Categories ──────────────────────────────────────────────────────────
+
+  getCategories() {
+    return sqliteService.getAllCategories();
+  }
+
+  createCategory(name) {
+    return sqliteService.createCategory(name);
+  }
+
+  deleteCategory(id) {
+    return sqliteService.deleteCategory(id);
+  }
+
+  // ─── GitHub Backup (fire-and-forget) ─────────────────────────────────────
+
+  _syncToGithub(message) {
+    if (!GITHUB_SYNC) return;
+    // Non-blocking: runs in background, failures are logged only
+    setImmediate(async () => {
+      try {
+        const menu = sqliteService.exportAll();
+        await githubService.writeMenu(menu, message);
+        logger.info('GitHub sync completed');
+      } catch (err) {
+        logger.warn(`GitHub sync failed (non-critical): ${err.message}`);
+      }
+    });
   }
 }
 
